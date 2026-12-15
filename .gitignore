@@ -1,0 +1,26 @@
+# Dependencies and build output
+node_modules/
+build/
+
+# Secrets: keep .env.example committed as a template
+.env
+.env.*
+!.env.example
+
+# Database: regenerate with `npm run seed`
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+
+# MCP traffic logs from scripts/tap.mjs (may contain real query results)
+logs/
+*.log
+
+# Personal Claude Code settings (the shared .claude/settings.json stays committed)
+.claude/settings.local.json
+
+# OS and editor files
+.DS_Store
+.vscode/
+.idea/
