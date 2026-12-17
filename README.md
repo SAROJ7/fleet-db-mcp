@@ -28,6 +28,7 @@ npm run build
 | Tool | `echo` | Connection check |
 | Resource | `schema://database` | Full CREATE statements |
 | Resource | `info://server` | Server metadata |
+| Resource template | `vehicle://{plate}` | One vehicle's details, driver and last 3 services; plate autocomplete; subscribable |
 | Prompt | `ask_data` | Guided question answering |
 
 ## Configuration
@@ -35,6 +36,14 @@ npm run build
 |---|---|---|
 | `DB_PATH` | `data/fleet.db` | SQLite file to serve |
 | `MAX_ROWS` | `500` | Upper bound for `run_query` limit |
+| `SUBSCRIPTION_POLL_MS` | `1000` | How often subscribed resources are checked for changes |
+
+## Resource subscriptions
+Clients can `resources/subscribe` to `vehicle://{plate}` or `schema://database` and receive
+`notifications/resources/updated` when its contents change. The server's own connection is
+read-only, so changes come from other processes: it polls SQLite's `PRAGMA data_version`
+(which moves when another connection commits) and notifies only for resources whose
+contents actually changed. See `src/resources/subscriptions.ts`.
 
 ## Safety
 - The connection is opened **read-only**, so SQLite rejects every write.
