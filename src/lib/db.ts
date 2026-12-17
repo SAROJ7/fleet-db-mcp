@@ -62,3 +62,63 @@ export function runQuery(db: Db, sql: string, limit: number, params: unknown[] =
   }
   return { rowCount: rows.length, truncated, rows };
 }
+
+/** One vehicle's sheet: details, assigned driver and last 3 services. Undefined if no such plate. */
+export function getVehicleSheet(db: Db, plate: string) {
+  const v = db
+    .prepare(
+      `SELECT v.id, v.plate, v.make, v.model, v.year, v.status, v.odometer_km, v.next_service_due,
+              d.name AS driver_name, d.phone AS driver_phone
+         FROM vehicles v LEFT JOIN drivers d ON d.id = v.driver_id
+        WHERE v.plate = ? COLLATE NOCASE`
+    )
+    .get(plate) as Row | undefined;
+  if (!v) return undefined;
+  const recent = db
+    .prepare(
+      `SELECT service_date, type, cost, odometer_km, notes
+         FROM service_records WHERE vehicle_id = ?
+        ORDER BY service_date DESC, id DESC LIMIT 3`
+    )
+    .all(v.id as number) as Row[];
+  const { driver_name, driver_phone, ...vehicle } = v;
+  return {
+    vehicle,
+    driver: driver_name ? { name: driver_name, phone: driver_phone } : null,
+    recent_services: recent,
+  };
+}
+
+/** Vehicles for a resource list, capped so the catalogue stays small. */
+export function listVehicles(db: Db, limit: number) {
+  return db
+    .prepare("SELECT plate, make, model, status FROM vehicles ORDER BY plate LIMIT ?")
+    .all(limit) as { plate: string; make: string; model: string; status: string }[];
+}
+
+/** Plates starting with `prefix` (case-insensitive), for autocomplete. */
+export function platesStartingWith(db: Db, prefix: string, limit: number): string[] {
+  const escaped = prefix.replace(/[\\%_]/g, (c) => "\\" + c);
+  return (
+    db
+      .prepare("SELECT plate FROM vehicles WHERE plate LIKE ? ESCAPE '\\' ORDER BY plate LIMIT ?")
+      .all(escaped + "%", limit) as { plate: string }[]
+  ).map((r) => r.plate);
+}
+
+/**
+ * SQLite's data_version: changes whenever ANOTHER connection commits to the file.
+ * Cheap to poll, so it tells us when to re-check subscribed resources.
+ */
+export function dataVersion(db: Db): number {
+  return (db.prepare("PRAGMA data_version").get() as { data_version: number }).data_version;
+}
+
+/** Count a query's rows, stopping at `cap` so a huge result can't stall the server. */
+export function countRows(db: Db, sql: string, cap: number): { count: number; capped: boolean } {
+  let count = 0;
+  for (const _ of db.prepare(sql).iterate()) {
+    if (++count >= cap) return { count, capped: true };
+  }
+  return { count, capped: false };
+}

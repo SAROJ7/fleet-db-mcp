@@ -1,10 +1,12 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createServer } from "../src/server.js";
 import { openDb, type Db } from "../src/lib/db.js";
 import { seed } from "../scripts/seed.js";
@@ -12,13 +14,13 @@ import { seed } from "../scripts/seed.js";
 const dir = mkdtempSync(join(tmpdir(), "mcp-test-"));
 const client = new Client({ name: "test-client", version: "0.0.0" });
 let db: Db;
+const dbPath = join(dir, "test.db");
 
 before(async () => {
-  const path = join(dir, "test.db");
-  seed(path);
-  db = openDb(path);
+  seed(dbPath);
+  db = openDb(dbPath);
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
-  await createServer(db).connect(serverT);
+  await createServer(db, { subscriptionPollMs: 50 }).connect(serverT);
   await client.connect(clientT);
 });
 after(async () => {
@@ -110,4 +112,78 @@ test("schema resource contains CREATE statements", async () => {
 test("ask_data prompt embeds the question", async () => {
   const r = await client.getPrompt({ name: "ask_data", arguments: { question: "Which vehicle costs most?" } });
   assert.match((r.messages[0].content as any).text, /Which vehicle costs most\?/);
+});
+
+// ---- Resource template: vehicle://{plate} ----
+
+test("vehicle template is advertised and its vehicles are listed", async () => {
+  const { resourceTemplates } = await client.listResourceTemplates();
+  assert.deepEqual(resourceTemplates.map((t) => t.uriTemplate), ["vehicle://{plate}"]);
+  const { resources } = await client.listResources();
+  assert.ok(resources.some((r) => r.uri === "vehicle://KA-01-AB-1234"));
+});
+
+test("reading vehicle://{plate} returns the vehicle, driver and recent services", async () => {
+  const r = await client.readResource({ uri: "vehicle://KA-01-AB-1234" });
+  const sheet = JSON.parse((r.contents[0] as any).text);
+  assert.equal(sheet.vehicle.plate, "KA-01-AB-1234");
+  assert.equal(sheet.driver.name, "Aarav Sharma");
+  assert.ok(sheet.recent_services.length > 0 && sheet.recent_services.length <= 3);
+});
+
+test("unknown plate is a resource-not-found error", async () => {
+  await assert.rejects(client.readResource({ uri: "vehicle://NOPE-0000" }), /not found/);
+});
+
+test("plate completion suggests matching plates", async () => {
+  const r = await client.complete({
+    ref: { type: "ref/resource", uri: "vehicle://{plate}" },
+    argument: { name: "plate", value: "ka-0" },
+  });
+  assert.ok(r.completion.values.includes("KA-01-AB-1234"));
+  assert.ok(r.completion.values.every((v) => v.startsWith("KA-0")));
+});
+
+// ---- Subscriptions (last: these write to the test database) ----
+
+const waitForUpdate = (uri: string, ms: number) =>
+  new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    updates.push((u) => { if (u === uri) { clearTimeout(timer); resolve(true); } });
+  });
+const updates: ((uri: string) => void)[] = [];
+const seen: string[] = [];
+
+test("server declares subscribe support", () => {
+  assert.equal(client.getServerCapabilities()?.resources?.subscribe, true);
+});
+
+test("subscribed vehicle is notified when another connection changes it; others are not", async () => {
+  client.setNotificationHandler(ResourceUpdatedNotificationSchema, (n) => {
+    seen.push(n.params.uri);
+    for (const fn of updates) fn(n.params.uri);
+  });
+  const hilux = "vehicle://KA-01-AB-1234";
+  await client.subscribeResource({ uri: hilux });
+
+  // Another process (a mechanic's app) logs a service, through its own writable connection.
+  const writer = new DatabaseSync(dbPath);
+  const updated = waitForUpdate(hilux, 2000);
+  writer.prepare(
+    "INSERT INTO service_records (vehicle_id, service_date, type, cost, odometer_km, notes) VALUES (1, '2099-01-01', 'oil change', 95, 99999, 'test')"
+  ).run();
+  assert.equal(await updated, true, "expected notifications/resources/updated for the Hilux");
+
+  // A change to a vehicle nobody watches must not notify.
+  seen.length = 0;
+  writer.prepare("UPDATE vehicles SET odometer_km = odometer_km + 1 WHERE plate = 'KA-02-CD-5678'").run();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(seen, []);
+
+  // After unsubscribing, changes to the Hilux are silent too.
+  await client.unsubscribeResource({ uri: hilux });
+  writer.prepare("UPDATE vehicles SET odometer_km = odometer_km + 1 WHERE plate = 'KA-01-AB-1234'").run();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(seen, []);
+  writer.close();
 });

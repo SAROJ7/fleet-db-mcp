@@ -1,9 +1,13 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { config } from "../config.js";
-import { describeTable, listTables, runQuery, tableExists, type Db } from "../lib/db.js";
+import { countRows, describeTable, listTables, runQuery, tableExists, type Db } from "../lib/db.js";
 import { checkReadOnlySql } from "../lib/sql-guard.js";
-import { fail, json } from "../lib/result.js";
+import { fail, json, ok } from "../lib/result.js";
+import { askAboutLargeResult } from "./large-result.js";
+
+/** Stop counting here: enough to tell the user "a lot" without scanning a huge table. */
+const COUNT_CAP = 10_000;
 
 const ro = { readOnlyHint: true, openWorldHint: false } as const;
 
@@ -48,11 +52,33 @@ export function registerDatabaseTools(server: McpServer, db: Db) {
       },
       annotations: ro,
     },
-    async ({ sql, limit }) => {
+    async ({ sql, limit }, extra) => {
       const problem = checkReadOnlySql(sql);
       if (problem) return fail(problem);
       try {
-        return json(runQuery(db, sql, limit));
+        const first = runQuery(db, sql, limit);
+        if (!first.truncated) return json(first);
+
+        // More rows than the limit: ask the human (elicitation), if the client can.
+        const { count, capped } = countRows(db, sql, COUNT_CAP);
+        const choice = await askAboutLargeResult(server, {
+          total: capped ? `more than ${COUNT_CAP.toLocaleString("en")}` : String(count),
+          limit,
+          maxRows: config.maxRows,
+          requestId: extra.requestId,
+        });
+
+        switch (choice.kind) {
+          case "unavailable": // fallback: today's behaviour
+            return json(first);
+          case "stopped":
+            return ok(
+              `The user ${choice.action === "decline" ? "declined" : "dismissed"} returning a large result (${count}${capped ? "+" : ""} rows). ` +
+                "No rows were returned. Ask how to narrow it down, or use an aggregate (COUNT, SUM, GROUP BY)."
+            );
+          case "limit":
+            return json({ ...runQuery(db, sql, choice.limit), totalRows: capped ? `${count}+` : count });
+        }
       } catch (err) {
         const msg = (err as Error).message;
         if (/readonly/i.test(msg)) return fail("This database is read-only; only SELECT queries are allowed.");
