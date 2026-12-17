@@ -113,3 +113,12 @@ export function platesStartingWith(db: Db, prefix: string, limit: number): strin
 export function dataVersion(db: Db): number {
   return (db.prepare("PRAGMA data_version").get() as { data_version: number }).data_version;
 }
+
+/** Count a query's rows, stopping at `cap` so a huge result can't stall the server. */
+export function countRows(db: Db, sql: string, cap: number): { count: number; capped: boolean } {
+  let count = 0;
+  for (const _ of db.prepare(sql).iterate()) {
+    if (++count >= cap) return { count, capped: true };
+  }
+  return { count, capped: false };
+}
